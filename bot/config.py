@@ -54,5 +54,8 @@ class Settings:
     # Папка для скриншотов оплаты
     payment_dir: str = os.getenv("PAYMENT_DIR", "payment_photo")
 
+    # Номер карты для оплаты
+    card_number: str = field(default_factory=lambda: _required("CARD_NUMBER"))
+
 
 settings = Settings()

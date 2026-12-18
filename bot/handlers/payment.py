@@ -1,8 +1,8 @@
 """Оформление и продление подписки с подтверждением оплаты админом."""
 from __future__ import annotations
-
 import logging
 import re
+
 from datetime import datetime
 from pathlib import Path
 
@@ -14,11 +14,13 @@ from bot.config import settings
 from bot.db import STATUS_PENDING, database
 from bot.keyboards import extend_choose_kb, payment_choose_kb
 from bot.states import WaitingScreenshot
+from bot.handlers.common import *
+
 
 logger = logging.getLogger(__name__)
 router = Router(name="payment")
 
-CARD_NUMBER = "2202 2053 8780 9871"  # TODO: вынести в .env (PAYMENT_CARD), если номер меняется
+CARD_NUMBER = settings.card_number
 
 
 def _payment_text(kind: str, months: int, price: int) -> str:
@@ -29,7 +31,8 @@ def _payment_text(kind: str, months: int, price: int) -> str:
         f"Оплата переводом на карту:\n<code>{CARD_NUMBER}</code>\n\n"
         f"Комиссия при переводе возлагается на отправителя.\n"
         f"После оплаты отправь сюда <b>скриншот подтверждения</b>.\n"
-        f"Подписка активируется после проверки платежа администратором."
+        f"Подписка активируется после проверки платежа администратором.\n\n"
+        f"❌ Отменить — /cancel"
     )
 
 
@@ -53,11 +56,7 @@ async def cb_ext_choose(cb: CallbackQuery) -> None:
 
 async def _select_tariff(cb: CallbackQuery, state: FSMContext, kind: str, tariff: str) -> None:
     months, price = settings.tariffs[tariff]
-    payment_id = await database.create_payment(
-        tg_id=cb.from_user.id, kind=kind, tariff=tariff, price=price
-    )
-    await database.set_pending_payment(cb.from_user.id, tariff)
-    await state.update_data(payment_id=payment_id, kind=kind, tariff=tariff)
+    await state.update_data(kind=kind, tariff=tariff, price=price)
     await state.set_state(WaitingScreenshot.state)
     await cb.message.answer(_payment_text(kind, months, price))
     await cb.answer()
@@ -85,18 +84,30 @@ async def cb_ext_tariff(cb: CallbackQuery, state: FSMContext) -> None:
     await _select_tariff(cb, state, kind="extend", tariff=tariff)
 
 
+# ---------------- отмена действия ----------------
+
+@router.message(WaitingScreenshot.state, F.text.in_({"/cancel", "/menu"}))
+async def msg_cancel(message: Message, state: FSMContext) -> None:
+    """Отмена ожидания скриншота. В БД ничего не чистим — там и нет ничего,
+    потому что запись создаётся только после получения фото."""
+    await state.clear()
+    await message.answer(WELCOME_TEXT, reply_markup=menu_kb().as_markup())
+
+
 # ---------------- скриншот оплаты ----------------
 
 @router.message(WaitingScreenshot.state, ~F.photo)
 async def msg_no_photo(message: Message) -> None:
-    await message.answer("Жду <b>фото-скриншот</b> чека об оплате. Отмена — /menu")
+    await message.answer("Жду <b>фото-скриншот</b> чека об оплате. Отмена — /cancel")
 
 
 @router.message(WaitingScreenshot.state, F.photo)
 async def msg_screenshot(message: Message, state: FSMContext) -> None:
     data = await state.get_data()
-    payment_id = data.get("payment_id")
-    if not payment_id:
+    kind = data.get("kind")
+    tariff = data.get("tariff")
+    price = data.get("price")
+    if not kind or not tariff or price is None:
         await state.clear()
         await message.answer("Заявка не найдена. Начни заново через меню: /menu")
         return
@@ -107,23 +118,29 @@ async def msg_screenshot(message: Message, state: FSMContext) -> None:
     photo = message.photo[-1]
     file = await message.bot.get_file(photo.file_id)
     safe_user = re.sub(r"[^\w-]", "", message.from_user.username or str(message.from_user.id))[:30]
-    fname = f"{datetime.now():%Y-%m-%d_%H%M%S}_{payment_id}_{safe_user}.jpg"
+    fname = f"{datetime.now():%Y-%m-%d_%H%M%S}_{safe_user}.jpg"
     destination = SAVE_DIR / fname
     print(destination)
     try:
         await message.bot.download_file(file.file_path, destination)
-        await database.set_payment_photo(payment_id, str(destination))
     except Exception as e:
         logger.exception("Не удалось сохранить скриншот")
         await message.answer(f"⚠️ Не удалось сохранить файл: {e}\nПопробуй ещё раз.")
         return
 
-    await state.clear()
-    await database.set_status(message.from_user.id, STATUS_PENDING)
+    # запись в БД ТОЛЬКО здесь, после успешного сохранения файла.
+    payment_id = await database.create_payment(
+        tg_id=message.from_user.id,
+        kind=kind,
+        tariff=tariff,
+        price=price,
+        photo_path=str(destination),
+    )
+    # Статус пользователя и тариф фиксируем тоже только сейчас.
+    await database.set_pending_payment(message.from_user.id, tariff)
 
-    payment = await database.get_payment(payment_id)
-    months, price = settings.tariffs[payment["tariff"]]
-    kind_txt = "новая подписка" if payment["kind"] == "new" else "продление"
+    months, _ = settings.tariffs[tariff]
+    kind_txt = "новая подписка" if kind == "new" else "продление"
 
     # пересылаем админу на модерацию
     from bot.keyboards import admin_confirm_kb
@@ -157,6 +174,7 @@ async def msg_screenshot(message: Message, state: FSMContext) -> None:
             )
             return
 
+    await state.clear()
     await message.answer(
         "✅ Скриншот отправлен администратору.\n"
         "Подписка активируется сразу после подтверждения оплаты — придёт уведомление."
