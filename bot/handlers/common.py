@@ -18,6 +18,9 @@ from bot.services import (
 )
 from bot.states import WaitingNickname
 from bot.xui_client import XUIError
+from bot.config import settings
+from bot.handlers.broadcast import admin_menu_kb
+from bot.scheduler import scheduler, check_4d_reminders
 
 logger = logging.getLogger(__name__)
 router = Router(name="common")
@@ -143,3 +146,27 @@ async def msg_link_nickname(message: Message, state: FSMContext) -> None:
 @router.message(StateFilter(WaitingNickname.state), ~F.text)
 async def msg_link_invalid(message: Message) -> None:
     await message.answer("Ожидается текстовый nickname. Для отмены — /menu")
+
+
+# -------------------Админ команды----------------------
+@router.message(Command("admin"), F.from_user.id == settings.admin_id)
+async def cmd_admin(message: Message) -> None:
+    await message.answer(
+        "🛠 <b>Админ-панель</b>",
+        reply_markup=admin_menu_kb().as_markup(),
+    )
+
+@router.message(Command("run_reminder"), F.from_user.id == settings.admin_id)
+async def cmd_run_reminder(message: Message) -> None:
+    """Принудительно запустить проверку напоминаний прямо сейчас."""
+    await message.answer("Запускаю проверку напоминаний вручную...")
+    await check_4d_reminders(message.bot)
+    await message.answer("Готово.")
+
+@router.message(Command("test_scheduler"), F.from_user.id == settings.admin_id)
+async def cmd_test_scheduler(message: Message) -> None:
+    jobs = scheduler.get_jobs() if scheduler.running else []
+    lines = [f"Running: {scheduler.running}", f"Jobs: {len(jobs)}"]
+    for j in jobs:
+        lines.append(f"  - {j.id}: next_run={j.next_run_time}")
+    await message.answer("\n".join(lines))

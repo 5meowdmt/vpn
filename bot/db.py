@@ -41,15 +41,16 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS payments (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     tg_id       INTEGER NOT NULL,
-    kind        TEXT NOT NULL,            -- new | extend
-    tariff      TEXT NOT NULL,            -- "1m" | "3m" | ...
-    price       INTEGER NOT NULL,         -- рублей
+    kind        TEXT NOT NULL,
+    tariff      TEXT NOT NULL,
+    price       INTEGER NOT NULL,
     photo_path  TEXT,
-    status      TEXT DEFAULT 'pending',   -- pending | approved | rejected
+    status      TEXT DEFAULT 'pending',
     created_at  TEXT,
     decided_at  TEXT
 );
 """
+
 
 
 def _now_iso() -> str:
@@ -65,8 +66,20 @@ class Database:
         self._db = await aiosqlite.connect(self.path)
         self._db.row_factory = aiosqlite.Row
         await self._db.executescript(_SCHEMA)
+        # Безопасная миграция: добавляем колонку, если её нет
+        await self._migrate_add_reminder_column()
         await self._db.commit()
         logger.info("БД подключена: %s", self.path)
+
+    async def _migrate_add_reminder_column(self) -> None:
+        """Добавляет reminder_4d_sent, если колонки ещё нет."""
+        async with self._db.execute("PRAGMA table_info(users)") as cur:
+            cols = [row["name"] for row in await cur.fetchall()]
+        if "reminder_4d_sent" not in cols:
+            await self._db.execute(
+                "ALTER TABLE users ADD COLUMN reminder_4d_sent INTEGER DEFAULT 0"
+            )
+            logger.info("Миграция: добавлена колонка reminder_4d_sent")
 
     async def close(self) -> None:
         if self._db:
@@ -119,13 +132,10 @@ class Database:
         )
         await self.db.commit()
 
-    async def save_subscription(
-        self, tg_id: int, email: str, sub_id: str, expiry_ms: int
-    ) -> None:
-        """Сохранить/обновить данные активной подписки (строка создаётся при /start)."""
+    async def save_subscription(self, tg_id, email, sub_id, expiry_ms) -> None:
         await self.db.execute(
             """UPDATE users SET email = ?, sub_id = ?, expiry_ms = ?, status = ?,
-                              tariff = NULL, updated_at = ?
+                              reminder_4d_sent = 0, updated_at = ?
                WHERE tg_id = ?""",
             (email, sub_id, expiry_ms, STATUS_ACTIVE, _now_iso(), tg_id),
         )
@@ -176,6 +186,69 @@ class Database:
         await self.db.execute(
             "UPDATE payments SET status = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
             (status, _now_iso(), payment_id),
+        )
+        await self.db.commit()
+
+# ---------------- рассылки и напоминания ----------------
+    async def get_users_for_broadcast(self, target: str) -> list[dict]:
+        """Список пользователей для ручной рассылки.
+        target: 'all' | 'active' | 'expired'
+        """
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+
+        if target == "active":
+            query = (
+                "SELECT tg_id, chat_id FROM users "
+                "WHERE status = 'active' AND expiry_ms > ?"
+            )
+            params = (now_ms,)
+        elif target == "expired":
+            query = (
+                "SELECT tg_id, chat_id FROM users "
+                "WHERE status = 'none' "
+                "   OR (status = 'active' AND expiry_ms <= ?)"
+            )
+            params = (now_ms,)
+        else:  # all
+            query = "SELECT tg_id, chat_id FROM users WHERE chat_id IS NOT NULL"
+            params = ()
+
+        async with self.db.execute(query, params) as cur:
+            rows = await cur.fetchall()
+            return [dict(r) for r in rows]
+
+    async def get_users_for_4d_reminder(self) -> list[dict]:
+        """Пользователи, которым нужно отправить напоминание за 4 дня."""
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        four_days_ms = 4 * 24 * 60 * 60 * 1000
+        target_ms = now_ms + four_days_ms
+        window_ms = 24 * 60 * 60 * 1000  # ±сутки, чтобы не пропустить при сбое крона
+
+        query = """
+            SELECT tg_id, chat_id, expiry_ms FROM users
+            WHERE status = 'active'
+              AND reminder_4d_sent = 0
+              AND expiry_ms BETWEEN ? AND ?
+              AND expiry_ms > 0
+        """
+        params = (target_ms - window_ms, target_ms + window_ms)
+
+        async with self.db.execute(query, params) as cur:
+            rows = await cur.fetchall()
+            return [dict(r) for r in rows]
+
+    async def mark_4d_reminder_sent(self, tg_id: int) -> None:
+        await self.db.execute(
+            "UPDATE users SET reminder_4d_sent = 1, updated_at = ? WHERE tg_id = ?",
+            (_now_iso(), tg_id),
+        )
+        await self.db.commit()
+
+    async def reset_4d_reminder_on_extend(self, tg_id: int) -> None:
+        """Сбрасывает флаг напоминания после продления, чтобы цикл повторялся."""
+        await self.db.execute(
+            "UPDATE users SET reminder_4d_sent = 0, updated_at = ? WHERE tg_id = ?",
+            (_now_iso(), tg_id),
         )
         await self.db.commit()
 

@@ -17,6 +17,7 @@ from bot.config import settings
 from bot.db import database
 from bot.handlers import get_routers
 from bot.xui_client import xui
+from bot.scheduler import setup_scheduler, shutdown_scheduler
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -31,16 +32,13 @@ async def main() -> None:
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     dp = Dispatcher(storage=MemoryStorage())
-
     for router in get_routers():
         dp.include_router(router)
 
-    # startup/shutdown хуки: БД и httpx-клиент панели
     dp.startup.register(database.connect)
     dp.shutdown.register(database.close)
     dp.shutdown.register(xui.close)
 
-    # Проверка связи с панелью при старте (не валит запуск при недоступности)
     try:
         await xui._login()
         logger.info("Панель x-ui доступна")
@@ -50,10 +48,18 @@ async def main() -> None:
     logger.info("Бот запущен...")
     try:
         await bot.delete_webhook(drop_pending_updates=True)
+
+        # Подключаем БД вручную ДО запуска планировщика
+        await database.connect()
+        # Запускаем планировщик (БД уже подключена — первый тик не упадёт)
+        from bot.scheduler import setup_scheduler, shutdown_scheduler
+        setup_scheduler(bot)
+
         await dp.start_polling(bot)
     finally:
+        shutdown_scheduler()
         await xui.close()
-
+        await database.close()
 
 if __name__ == "__main__":
     try:
